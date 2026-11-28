@@ -47,6 +47,8 @@ TABLE_IDS={128197714,128016534,128048285,128048284,128053412,
 FENCE_SECONDS=120
 # The worker loop publishes (its heartbeat) at least this often, whatever the lobby refresh interval.
 HEARTBEAT_SECONDS=30
+LOBBY_SCAN_TIMEOUT_SECONDS=45
+RECONCILIATION_RETRY_SECONDS=30
 WATCH_SECONDS=5
 DATABASE_RETRY_SECONDS=2
 # A fenced worker's last tries to leave its ring tables: the current hand first, then at once.
@@ -127,7 +129,19 @@ RECONCILE_CONCURRENCY = 6
 
 def rate_limited(exc):
     """A poker site's rate-limit answer (HTTP 429, RATE_LIMITED / RATE_LIMIT_EXCEEDED)."""
-    return getattr(exc,'status',None)==429 or 'RATE_LIMIT' in str(getattr(exc,'code','') or exc)
+    return (getattr(exc,'status',None)==429
+            or getattr(getattr(exc,'response',None),'status_code',None)==429
+            or 'HTTP 429' in str(exc)
+            or 'RATE_LIMIT' in str(getattr(exc,'code','') or exc))
+
+
+def lobby_error_code(exc):
+    """A short, safe reason a lobby listing failed: the site's error code (API_KEY_EXPIRED, HTTP_401) or the
+    exception class. Never the message or response body."""
+    code=getattr(exc,'code',None)
+    if isinstance(code,str) and 0<len(code)<=64 and code.replace('_','').replace('-','').replace('.','').isalnum():
+        return code.upper()
+    return type(exc).__name__[:64]
 
 
 def lobby_observer_usable(session):
@@ -840,74 +854,92 @@ class Pilot:
         scan_started=time.monotonic()
         observer=None
         temporary=None
+        scan_account=None
         last_error=None
-        # A single account socket must never be a controller-wide dependency.
-        candidates=sorted(self.clients.values(),key=lambda c: not lobby_observer_usable(c))
-        # A disabled PC logs no account in just to scan the lobby; seated accounts still read their own tables.
-        if not any(lobby_observer_usable(c) for c in candidates) and                 await asyncio.to_thread(getattr(self.repo,'machine_enabled',lambda:True)):
-            scan_account=await asyncio.to_thread(self.repo.claim_observer)
-            if scan_account is not None and scan_account not in self.policies:
-                await asyncio.to_thread(self.repo.release_observer,scan_account)
-                await self.configuration()
-                scan_account=await asyncio.to_thread(self.repo.claim_observer)
-            if scan_account is not None:
-                temporary=Session(self.policies[scan_account],self.decision,self.rng,site=self.config['site'])
-                try:await temporary.open('lobby scan')
-                except BaseException:
-                    await asyncio.to_thread(self.repo.release_observer,scan_account)
-                    raise
-                candidates.append(temporary)
-        for candidate in candidates:
-            try:
-                await candidate.ready.wait()
-                if not lobby_observer_usable(candidate):
-                    continue
-                await candidate.client.list_tables()
-                lobby=list(candidate.client.tables.values())
-                # EvenBet's demo lobby is limited to the audited tables; BluffPoker's lobby lists only plain
-                # NLH/PLO ring tables (the client drops tournament and special formats).
-                allowed=TABLE_IDS if self.platform==EVENBET else None
-                info={t['i']:t for t in lobby if (allowed is None or t['i'] in allowed) and observed_ring_table(t)}
-                # Subscribe to every table concurrently instead of one at a time; a lobby
-                # scan has nothing to gain from pacing itself like real table play does.
-                async def join_table(tid):
-                    version=candidate.client.state_versions.get(tid,0)
-                    await candidate.client.join(tid)
-                    await candidate.client.wait_state(tid,lambda s,tid=tid,version=version: candidate.client.state_versions.get(tid,0)>version)
-                await asyncio.gather(*(join_table(tid) for tid in info))
-                observer=candidate
-                self.info=info
-                break
-            except Exception as exc:
-                last_error=exc
-                log.warning('Lobby observer failed for %s: %s',
-                            candidate.policy['Username'],type(exc).__name__)
-                # Every other account would get the same answer and only prolong the limit (34 failed scans
-                # in a row on machine 5, 2026-11-08 06:17).
-                if rate_limited(exc):
-                    break
-        if observer is None:
-            if temporary: await temporary.close()
-            if temporary:await asyncio.to_thread(self.repo.release_observer,temporary.policy['BotAccountId'])
-            if not candidates:
-                self.info={};self.tables=[];self.seats={}
-                return
-            # The bots keep playing: only this lobby snapshot is missing. Stopping the site here dropped every
-            # seat (BluffPoker keeps a disconnected seat ~29 s) because of a lobby rate limit (machine 5, 06:17).
-            log.warning('Lobby scan skipped this round, no observer could list the lobby: %s',
-                        type(last_error).__name__ if last_error else 'no answer')
+        try:
+            async with asyncio.timeout(LOBBY_SCAN_TIMEOUT_SECONDS):
+                # A single account socket must never be a controller-wide dependency.
+                candidates=sorted(self.clients.values(),key=lambda c: not lobby_observer_usable(c))
+                # A disabled PC logs no account in just to scan the lobby; seated accounts still read their own tables.
+                if not any(lobby_observer_usable(c) for c in candidates) and                 await asyncio.to_thread(getattr(self.repo,'machine_enabled',lambda:True)):
+                    scan_account=await asyncio.to_thread(self.repo.claim_observer)
+                    if scan_account is not None and scan_account not in self.policies:
+                        await asyncio.to_thread(self.repo.release_observer,scan_account)
+                        scan_account=None
+                        await self.configuration()
+                        scan_account=await asyncio.to_thread(self.repo.claim_observer)
+                    if scan_account is not None:
+                        temporary=Session(self.policies[scan_account],self.decision,self.rng,site=self.config['site'])
+                        await temporary.open('lobby scan')
+                        candidates.append(temporary)
+                for candidate in candidates:
+                    try:
+                        await candidate.ready.wait()
+                        if not lobby_observer_usable(candidate):
+                            continue
+                        await candidate.client.list_tables()
+                        lobby=list(candidate.client.tables.values())
+                        # EvenBet's demo lobby is limited to the audited tables; BluffPoker's lobby lists only plain
+                        # NLH/PLO ring tables (the client drops tournament and special formats).
+                        allowed=TABLE_IDS if self.platform==EVENBET else None
+                        info={t['i']:t for t in lobby if (allowed is None or t['i'] in allowed) and observed_ring_table(t)}
+                        # Subscribe to every table concurrently instead of one at a time; a lobby
+                        # scan has nothing to gain from pacing itself like real table play does.
+                        async def join_table(tid):
+                            version=candidate.client.state_versions.get(tid,0)
+                            await candidate.client.join(tid)
+                            await candidate.client.wait_state(tid,lambda s,tid=tid,version=version: candidate.client.state_versions.get(tid,0)>version)
+                        subscriptions=[asyncio.create_task(join_table(tid)) for tid in info]
+                        try:
+                            await asyncio.gather(*subscriptions)
+                        finally:
+                            for subscription in subscriptions:subscription.cancel()
+                            await asyncio.gather(*subscriptions,return_exceptions=True)
+                        observer=candidate
+                        self.info=info
+                        break
+                    except Exception as exc:
+                        last_error=exc
+                        # The code and status say why (API_KEY_EXPIRED 401 hid behind the bare class name for hours
+                        # on site 1006, 2026-11-28).
+                        log.warning('Lobby observer failed for %s: %s %s %s',
+                                    candidate.policy['Username'],type(exc).__name__,
+                                    getattr(exc,'code','') or '',getattr(exc,'status','') or '')
+                        # Every other account would get the same answer and only prolong the limit (34 failed scans
+                        # in a row on machine 5, 2026-11-08 06:17).
+                        if rate_limited(exc):
+                            break
+                if observer is None:
+                    if not candidates:
+                        self.info={};self.tables=[];self.seats={}
+                        return
+                    # The bots keep playing: only this lobby snapshot is missing. Stopping the site here dropped every
+                    # seat (BluffPoker keeps a disconnected seat ~29 s) because of a lobby rate limit (machine 5, 06:17).
+                    log.warning('Lobby scan skipped this round, no observer could list the lobby: %s %s',
+                                type(last_error).__name__ if last_error else 'no answer',
+                                getattr(last_error,'code','') or '')
+                    await self.report_lobby(last_error or 'NO_ANSWER')
+                    return
+                observer_states=copy.deepcopy(observer.client.states)
+                observer_observed=dict(observer.observed)
+                # SNGs and MTTs are published as lobby rows too; a failed listing only skips them this round.
+                try:observer_tournaments=await observer.client.list_tournaments() if hasattr(observer,'tourneys') else None
+                except Exception as exc:
+                    observer_tournaments=None
+                    log.warning('Tournament listing failed for %s: %s',observer.policy['Username'],type(exc).__name__)
+        except TimeoutError:
+            log.warning('Lobby scan skipped after exceeding its %s s deadline',LOBBY_SCAN_TIMEOUT_SECONDS)
+            await self.report_lobby('SCAN_TIMEOUT')
             return
-        observer_states=copy.deepcopy(observer.client.states)
-        observer_observed=dict(observer.observed)
-        # SNGs and MTTs are published as lobby rows too; a failed listing only skips them this round.
-        try:observer_tournaments=await observer.client.list_tournaments() if hasattr(observer,'tourneys') else None
-        except Exception as exc:
-            observer_tournaments=None
-            log.warning('Tournament listing failed for %s: %s',observer.policy['Username'],type(exc).__name__)
-        if temporary:
-            await temporary.close()
-            await asyncio.to_thread(self.repo.release_observer,temporary.policy['BotAccountId'])
-            log.info('Logout confirmed after lobby scan: %s',temporary.policy['Username'])
+        finally:
+            try:
+                if temporary:
+                    await asyncio.wait_for(temporary.close(),10)
+            except TimeoutError:
+                log.warning('Temporary lobby observer logout timed out; letting its lease expire')
+            else:
+                if scan_account is not None:
+                    await asyncio.to_thread(self.repo.release_observer,scan_account)
         stamp=now(); native={c.client.player_id:aid for aid,c in self.clients.items()}
         # Our own accounts are split across machines; the observer that happens
         # to run this scan only has this machine's accounts in self.clients.
@@ -935,7 +967,22 @@ class Pilot:
             remember_buy_ins(self.platform,self.tables)
         took=time.monotonic()-scan_started
         (log.warning if took>10 else log.debug)('Lobby scan of %s tables took %.1f s',len(self.tables),took)
+        await self.report_lobby(None)
         await self.reconcile_observed_entries()
+
+    async def report_lobby(self,error):
+        """Store why the lobby cannot be listed, or that it can again, so the backoffice and AI diagnosis name the
+        cause (an expired client API key left site 1006 without a lobby for hours behind a bare class name, 2026-11-28).
+        Written when the status changes and once a minute while it keeps failing."""
+        report=getattr(getattr(self,'repo',None),'report_lobby_status',None)
+        if report is None:return
+        code=None if error is None else error if isinstance(error,str) else lobby_error_code(error)
+        stamp=time.monotonic();last=getattr(self,'lobby_reported',None)
+        if last and last[0]==code and (code is None or stamp-last[1]<60):return
+        self.lobby_reported=(code,stamp)
+        try:await asyncio.to_thread(report,code)
+        except Exception as exc:
+            log.warning('Lobby status could not be stored: %s',type(exc).__name__)
 
     async def reconcile_observed_entries(self):
         """Close only seats absent in a complete fresh snapshot newer than the journal."""
@@ -1437,7 +1484,7 @@ class Pilot:
         with diagnostic_phase(self,'startup_decision'):
             await self.decision.require_hand_history(self.platform)
         self.end=now()+timedelta(days=3650) if not self.args.seconds else now()+timedelta(seconds=self.args.seconds)
-        chat_task=manual_task=live_task=watch_task=None
+        chat_task=manual_task=live_task=watch_task=refresh_task=None
         try:
             # Holding the PC's worker lock proves the worker behind a fresh heartbeat has exited: a crashed worker
             # used to block its replacement for 90 s, and BluffPoker gives up a disconnected seat after ~29 s.
@@ -1445,7 +1492,16 @@ class Pilot:
             gone=self.worker_lock.acquire()
             with diagnostic_phase(self,'startup_reconciliation'):
                 recovery=await asyncio.to_thread(self.repo.start_cloud_worker,gone) if gone else                 await asyncio.to_thread(self.repo.start_cloud_worker)
-                await self.reconcile_cloud_entries(recovery)
+                reconciling=asyncio.create_task(self.reconcile_cloud_entries(recovery))
+                try:
+                    while not reconciling.done():
+                        await asyncio.wait((reconciling,),timeout=HEARTBEAT_SECONDS)
+                        if not reconciling.done():
+                            await asyncio.to_thread(self.repo.heartbeat_reconciling_worker)
+                    await reconciling
+                finally:
+                    reconciling.cancel()
+                    await asyncio.gather(reconciling,return_exceptions=True)
                 await asyncio.to_thread(self.repo.finish_cloud_worker_reconciliation)
             self.last_heartbeat=time.monotonic()  # reconciliation just committed a fresh database heartbeat
             self.started=True
@@ -1462,11 +1518,18 @@ class Pilot:
             while (not self.args.seconds or now()<self.end) and not self.stopping():
                 tick=time.monotonic()
                 try:
-                    if tick>=next_refresh:
-                        with diagnostic_phase(self,'refresh'):await self.refresh()
-                        with diagnostic_phase(self,'publish'):await self.publish()
+                    refresh_finished=refresh_task is not None and refresh_task.done()
+                    if refresh_finished:
+                        completed,refresh_task=refresh_task,None
+                        try:
+                            await completed
+                        except Exception:
+                            next_refresh=tick
+                            raise
+                    if refresh_task is None and tick>=next_refresh:
+                        refresh_task=asyncio.create_task(self.refresh())
                         next_refresh=tick+self.config['site']['LobbyRefreshSeconds']
-                    elif tick-self.last_heartbeat>=HEARTBEAT_SECONDS:
+                    if refresh_finished or tick-self.last_heartbeat>=HEARTBEAT_SECONDS:
                         with diagnostic_phase(self,'publish'):await self.publish()
                     if tick>=next_claim:
                         with diagnostic_phase(self,'claim'):
@@ -1502,6 +1565,9 @@ class Pilot:
             asyncio.current_task().uncancel()
             raise WorkerFenced(f'No heartbeat reached the database for {self.fenced:.0f} s') from None
         finally:
+            if refresh_task:
+                refresh_task.cancel()
+                await asyncio.gather(refresh_task,return_exceptions=True)
             if watch_task:
                 with diagnostic_phase(self,'cleanup_watchdog'):
                     watch_task.cancel()
@@ -1610,6 +1676,22 @@ class Pilot:
             return [tid for tid in list(c.workers) if tid not in tournament]
         await asyncio.gather(*(leave(c,tid) for c in list(self.clients.values()) for tid in ring_tables(c)))
 
+    async def retry_rate_limited_reconciliation(self,operation,*args):
+        while True:
+            delay=getattr(self,'reconciliation_retry_at',0)-time.monotonic()
+            if delay>0:
+                await asyncio.sleep(delay)
+                continue
+            try:
+                return await operation(*args)
+            except Exception as exc:
+                if not rate_limited(exc):
+                    raise
+                if time.monotonic()>=getattr(self,'reconciliation_retry_at',0):
+                    log.warning('Poker site rate limited startup reconciliation; retrying in %s s',
+                                RECONCILIATION_RETRY_SECONDS)
+                    self.reconciliation_retry_at=time.monotonic()+RECONCILIATION_RETRY_SECONDS
+
     async def reconcile_cloud_entries(self,rows):
         """Prove old-epoch seats against the poker site before making this worker ready.
 
@@ -1622,16 +1704,18 @@ class Pilot:
         async def lobby_for(session):
             async with lobby_lock:
                 if shared['lobby'] is None:
-                    await session.client.list_tables()
+                    await self.retry_rate_limited_reconciliation(session.client.list_tables)
                     shared['lobby']={table_key(t['i']):dict(t) for t in session.client.tables.values()}
             return shared['lobby']
         async def one(aid,entries):
             async with slots:
                 await self.reconcile_account(aid,entries,lobby_for)
-        results=await asyncio.gather(*(one(aid,entries) for aid,entries in grouped.items()),return_exceptions=True)
-        failed=[r for r in results if isinstance(r,BaseException)]
-        if failed:
-            raise failed[0]
+        pending=[asyncio.create_task(one(aid,entries)) for aid,entries in grouped.items()]
+        try:
+            await asyncio.gather(*pending)
+        finally:
+            for task in pending:task.cancel()
+            await asyncio.gather(*pending,return_exceptions=True)
 
     async def reconcile_account(self,aid,entries,lobby_for):
         from .mtt_sessions import waits_for_mtt
@@ -1651,7 +1735,7 @@ class Pilot:
             else:live.append(row)
         if not live:return
         entries=live
-        session=await self.session_for(aid)
+        session=await self.retry_rate_limited_reconciliation(self.session_for,aid)
         lobby=await lobby_for(session)
         for row in entries:
             if str(row['TableId']).startswith('T'):
@@ -1681,7 +1765,7 @@ class Pilot:
                 continue
             tid=table_key(row['TableId'])
             info=dict(lobby.get(tid) or session.client.tables.get(tid) or {'i':tid,'n':str(tid)})
-            status=await session.adopt(tid,info)
+            status=await self.retry_rate_limited_reconciliation(session.adopt,tid,info)
             if status is None:
                 await asyncio.to_thread(self.repo.close_reconciled_entry,row['EntryId'])
                 log.info('Restart reconciliation confirmed absent: %s / %s',row['Username'],tid)

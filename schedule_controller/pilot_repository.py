@@ -397,6 +397,16 @@ class Repository(ChatRepository,ManualRepository):
             return bool(row and row['IsEnabled'])
 
     @retry_deadlocks
+    def report_lobby_status(self,code):
+        """code: why this PC's last lobby scan failed (None: it succeeded). Since: start of the current failure."""
+        with self.transaction() as db:
+            db.execute("""DECLARE @code varchar(64)=CONVERT(varchar(64),?);
+                UPDATE scheduler.MachineAssignment SET LobbyErrorCode=@code,
+                    LobbyErrorSinceUtc=CASE WHEN @code IS NULL THEN NULL ELSE COALESCE(LobbyErrorSinceUtc,SYSUTCDATETIME()) END,
+                    LobbyErrorUtc=CASE WHEN @code IS NULL THEN NULL ELSE SYSUTCDATETIME() END
+                WHERE SiteId=:site AND MachineId=:machine AND WorkerEpoch=?""",code,self.epoch)
+
+    @retry_deadlocks
     def release_observer(self,account):
         with self.transaction() as db:
             db.execute("""DELETE l FROM scheduler.AccountLease l WHERE l.SiteId=:site AND l.MachineId=:machine AND l.WorkerEpoch=? AND l.BotAccountId=?
@@ -497,6 +507,14 @@ class Repository(ChatRepository,ManualRepository):
             if not remaining:
                 # The session stays open; the scheduler rejoins it until its planned end.
                 db.execute("DELETE scheduler.AccountLease WHERE SiteId=:site AND BotAccountId=?",entry['BotAccountId'])
+
+    @retry_deadlocks
+    def heartbeat_reconciling_worker(self):
+        with self.transaction() as db:
+            cursor=db.execute("""UPDATE scheduler.MachineAssignment SET LastHeartbeatUtc=SYSUTCDATETIME()
+                WHERE SiteId=:site AND MachineId=:machine AND WorkerEpoch=? AND IsReady=0""",self.epoch)
+            if cursor.rowcount!=1:
+                raise RuntimeError('Worker epoch lost during reconciliation')
 
     @retry_deadlocks
     def finish_cloud_worker_reconciliation(self):

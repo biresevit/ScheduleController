@@ -410,6 +410,28 @@ def test_a_rate_limited_lobby_scan_stops_at_the_first_account():
     p.clients[2].client.list_tables.assert_not_awaited()
 
 
+def test_a_failed_lobby_scan_reports_the_site_error_code_and_clears_it_after_a_scan(monkeypatch):
+    from poker_controller.bluffpoker import BluffPokerError
+    import schedule_controller.pilot as module
+    expired=BluffPokerError('API_KEY_EXPIRED',status=401,topic='tables',terminal=True)
+    reported=[]
+    p=Pilot.__new__(Pilot)
+    p.clients={1:_observer('monica',expired),2:_observer('kate',expired)}
+    p.entries={};p.info={};p.tables=[];p.seats={};p.config={'site':{'Platform':'BluffPoker'}}
+    p.repo=SimpleNamespace(report_lobby_status=reported.append)
+    asyncio.run(p.refresh())
+    asyncio.run(p.refresh())  # unchanged within a minute: not written again
+    assert reported==['API_KEY_EXPIRED']
+    clock=[module.time.monotonic()+61]
+    monkeypatch.setattr(module.time,'monotonic',lambda:clock[0])
+    asyncio.run(p.refresh())  # still failing after a minute: refreshed so it reads as current
+    assert reported==['API_KEY_EXPIRED']*2
+    asyncio.run(p.report_lobby(None))
+    assert reported[-1] is None
+    assert module.lobby_error_code(ConnectionError())=='ConnectionError'
+    assert module.lobby_error_code(BluffPokerError('not a code: <html>'))=='BluffPokerError'
+
+
 def test_restart_reconciliation_lists_the_lobby_once_and_runs_accounts_together():
     running=[];peak=[0];listings=[]
     p=Pilot.__new__(Pilot)
