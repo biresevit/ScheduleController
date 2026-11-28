@@ -56,6 +56,17 @@ FENCE_FINISH_SECONDS=60
 FENCE_LEAVE_SECONDS=15
 # How long a fenced worker waits for its cancelled jobs; one stuck behind the database call is abandoned.
 FENCE_JOBS_SECONDS=10
+# Poker clients are closed together, each given this long. Closed one by one, ~160 seats whose sockets waited out the
+# close handshake kept a fenced worker in cleanup for over 30 minutes, unseen by the scheduler (PC 1030, 2026-11-28).
+CLIENT_CLOSE_SECONDS=20
+
+
+async def close_clients(clients,seconds=CLIENT_CLOSE_SECONDS):
+    async def close(client):
+        try:await asyncio.wait_for(client.close(),seconds)
+        except asyncio.TimeoutError:log.warning('A poker client did not close within %s s; abandoning it',seconds)
+        except Exception as exc:log.warning('A poker client failed to close (%s)',type(exc).__name__)
+    await asyncio.gather(*(close(c) for c in clients))
 
 
 class WorkerFenced(RuntimeError):
@@ -1604,7 +1615,7 @@ class Pilot:
                 else:
                     log.info('Preserving active poker seats for restart reconciliation')
             with diagnostic_phase(self,'cleanup_clients'):
-                for c in list(self.clients.values()): await c.close()
+                await close_clients(list(self.clients.values()))
             self.clients.clear()
             with diagnostic_phase(self,'cleanup_decision'):await self.decision.close()
             log.info('Cloud worker stopped. Status: %s',self.output/'status.json')

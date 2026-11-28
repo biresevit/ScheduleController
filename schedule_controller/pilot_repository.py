@@ -595,13 +595,20 @@ class Repository(ChatRepository,ManualRepository):
             owned=db.one("SELECT WorkerEpoch FROM scheduler.MachineAssignment WHERE SiteId=:site AND MachineId=:machine")
             if not owned or str(owned['WorkerEpoch']).lower()!=str(self.epoch).lower():
                 raise RuntimeError('Worker epoch lost')
+            # Process CPU: 100 = one full core (the worker's Python code runs on one core at a time). Loop lag: how
+            # late the worker's event loop woke up since the previous sample (migration 047).
             db.execute("""INSERT scheduler.MachineTelemetry(
                 SiteId,MachineId,CpuPercent,MemoryPercent,DiskPercent,DiskFreeBytes,DiskTotalBytes,
-                ActiveEntries,PokerControllerVersion,PDecisionVersion) VALUES(:site,:machine,?,?,?,?,?,(SELECT COUNT(*) FROM scheduler.Entry
+                ActiveEntries,PokerControllerVersion,PDecisionVersion,LogicalCpus,MaxCoreCpuPercent,WorkerCpuPercent,
+                WorkerMemoryMb,WorkerThreads,DecisionCpuPercent,DecisionMemoryMb,LoopLagMaxMs,LoopLagAvgMs,LoopStallSeconds)
+                VALUES(:site,:machine,?,?,?,?,?,(SELECT COUNT(*) FROM scheduler.Entry
                     WHERE SiteId=:site AND MachineId=:machine AND IsOpen=1
-                      AND Status IN ('seated','sitting_out','draining')),?,?)""",metrics['cpu_percent'],metrics['memory_percent'],
+                      AND Status IN ('seated','sitting_out','draining')),?,?,?,?,?,?,?,?,?,?,?,?)""",metrics['cpu_percent'],metrics['memory_percent'],
                 metrics['disk_percent'],metrics['disk_free_bytes'],metrics['disk_total_bytes'],
-                metrics.get('poker_controller_version'),metrics.get('pdecision_version'))
+                metrics.get('poker_controller_version'),metrics.get('pdecision_version'),
+                *(metrics.get(k) for k in ('logical_cpus','max_core_percent','worker_cpu_percent','worker_memory_mb',
+                    'worker_threads','decision_cpu_percent','decision_memory_mb','loop_lag_max_ms','loop_lag_avg_ms',
+                    'loop_stall_seconds')))
             db.execute("DELETE scheduler.MachineTelemetry WHERE MachineId=:machine AND SampledUtc<DATEADD(day,-90,SYSUTCDATETIME())")
 
     def publish_account_diagnostic(self,account_id,available_native,outcome,source='periodic',wallets=None):
