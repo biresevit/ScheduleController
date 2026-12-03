@@ -569,3 +569,37 @@ def test_restart_adoption_accepts_only_definitive_bluffpoker_closed_table():
             with pytest.raises(BluffPokerError) as caught:asyncio.run(session.adopt(42,{'i':42}))
             assert caught.value is error
             assert 42 in session.client.tables and 42 in session.client.states
+
+
+def lobby_pilot(closed,listed=('a','b','gone')):
+    from poker_controller.bluffpoker import BluffPokerError
+    row=lambda tid:{'i':tid,'n':tid,'g':72,'p':80,'bb':100,'mn':4000,'mx':10000,'mp':2}
+    joined=[];stamp=datetime.now(timezone.utc);versions={};states={};observed={}
+    async def list_tables():return [row(t) for t in listed]
+    async def join(tid):
+        joined.append(tid)
+        if tid in closed:raise BluffPokerError('TABLE_CLOSED',status=404)
+        versions[tid]=versions.get(tid,0)+1;states[tid]={'s':[None,None]};observed[tid]=stamp
+    async def wait_state(tid,predicate):assert predicate(states[tid])
+    ready=asyncio.Event();ready.set()
+    client=SimpleNamespace(player_id='me',tables={t:row(t) for t in ('old',*listed)},states=states,state_versions=versions,
+        list_tables=list_tables,join=join,wait_state=wait_state,connection=SimpleNamespace(failure=None))
+    session=SimpleNamespace(client=client,ready=ready,failures=[],observed=observed,policy={'Username':'x'})
+    p=Pilot.__new__(Pilot);p.config={"site":{"Platform":"BluffPokerPlatform"}};p.clients={1:session};p.policies={};p.entries={};p.info={};p.tables=[];p.seats={}
+    p.reports=[]
+    async def report(error):p.reports.append(error)
+    p.report_lobby=report
+    return p,joined
+
+
+def test_bluffpoker_scan_skips_closed_tables():
+    # Site 1006, 2026-12-03: one closed table failed every scan and the site stopped joining.
+    p,joined=lobby_pilot(closed={'old','gone'})
+    asyncio.run(p.refresh())
+    assert sorted(joined)==['a','b','gone'] and sorted(t['id'] for t in p.tables)==['a','b'] and p.reports==[None]
+
+
+def test_bluffpoker_scan_fails_when_no_table_answers():
+    p,_=lobby_pilot(closed={'a','b','gone'})
+    asyncio.run(p.refresh())
+    assert p.tables==[] and p.reports[0].code=='TABLE_CLOSED'

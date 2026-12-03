@@ -162,6 +162,11 @@ def lobby_observer_usable(session):
                 getattr(getattr(session.client,'hub',None),'failed',None))
 
 
+def table_gone(exc):
+    """A BluffPoker table that closed (404) or whose engine never answers; other tables are unaffected."""
+    return isinstance(exc,TimeoutError) or getattr(exc,'code',None) in ('TABLE_CLOSED','UNKNOWN_TABLE')
+
+
 def observed_ring_table(table):
     """Ring tables published to the lobby (Live Tables): NLH, PLO4 and PLO5, no-limit or pot-limit. The scheduler
     decides separately which of them bots join (planner: NLH and PLO4 only)."""
@@ -888,26 +893,35 @@ class Pilot:
                         await candidate.ready.wait()
                         if not lobby_observer_usable(candidate):
                             continue
-                        await candidate.client.list_tables()
-                        lobby=list(candidate.client.tables.values())
+                        listed=await candidate.client.list_tables()
+                        # client.tables keeps every table the account ever saw. BluffPoker lists the whole lobby each
+                        # time, so a closed table must not be joined again: its 404 failed the scan (2026-12-03).
+                        lobby=listed if self.platform==BLUFFPOKER else list(candidate.client.tables.values())
                         # EvenBet's demo lobby is limited to the audited tables; BluffPoker's lobby lists only plain
                         # NLH/PLO ring tables (the client drops tournament and special formats).
                         allowed=TABLE_IDS if self.platform==EVENBET else None
                         info={t['i']:t for t in lobby if (allowed is None or t['i'] in allowed) and observed_ring_table(t)}
                         # Subscribe to every table concurrently instead of one at a time; a lobby
                         # scan has nothing to gain from pacing itself like real table play does.
+                        skipped={}
                         async def join_table(tid):
                             version=candidate.client.state_versions.get(tid,0)
-                            await candidate.client.join(tid)
-                            await candidate.client.wait_state(tid,lambda s,tid=tid,version=version: candidate.client.state_versions.get(tid,0)>version)
+                            try:
+                                await candidate.client.join(tid)
+                                await candidate.client.wait_state(tid,lambda s,tid=tid,version=version: candidate.client.state_versions.get(tid,0)>version)
+                            except Exception as exc:
+                                if self.platform!=BLUFFPOKER or not table_gone(exc):raise
+                                skipped[tid]=exc  # it closed after the listing: only this table is left out
                         subscriptions=[asyncio.create_task(join_table(tid)) for tid in info]
                         try:
                             await asyncio.gather(*subscriptions)
                         finally:
                             for subscription in subscriptions:subscription.cancel()
                             await asyncio.gather(*subscriptions,return_exceptions=True)
+                        if skipped and len(skipped)==len(info):
+                            raise next(iter(skipped.values()))  # no table answered: not a usable lobby
                         observer=candidate
-                        self.info=info
+                        self.info={tid:row for tid,row in info.items() if tid not in skipped}
                         break
                     except Exception as exc:
                         last_error=exc
