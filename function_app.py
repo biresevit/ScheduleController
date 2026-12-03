@@ -34,3 +34,10 @@ def hand_history_results_tick(timer: func.TimerRequest) -> None:
         return
     result = HandHistoryProcessor().tick(limit=100)
     logging.info("Hand-history result processing completed: %s", result)
+
+
+@app.timer_trigger(schedule="20 */5 * * * *", arg_name="timer", run_on_startup=False, use_monitor=True)
+def health_alerts_tick(timer: func.TimerRequest) -> None:
+    # Without TELEGRAM_BOT_TOKEN problems are recorded and logged, not sent (tools/telegram_alerts.py sets it).
+    from schedule_controller.health_alerts import tick
+    logging.info("Health checks completed: %s", tick())
