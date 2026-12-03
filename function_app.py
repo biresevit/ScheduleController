@@ -41,3 +41,9 @@ def health_alerts_tick(timer: func.TimerRequest) -> None:
     # Without TELEGRAM_BOT_TOKEN problems are recorded and logged, not sent (tools/telegram_alerts.py sets it).
     from schedule_controller.health_alerts import tick
     logging.info("Health checks completed: %s", tick())
+
+
+@app.timer_trigger(schedule="50 17 * * * *", arg_name="timer", run_on_startup=False, use_monitor=True)
+def cleanup_tick(timer: func.TimerRequest) -> None:
+    from schedule_controller.cleanup import tick
+    logging.info("Old hand histories deleted: %s", tick())

@@ -23,10 +23,10 @@ def is_transient_database_error(error):
     state=str(error.args[0])
     if state in {'HYT00','HYT01','40001'} or state.startswith('08'):
         return True
-    # Azure SQL throttling/failover and SQL Server lock timeouts.
+    # Azure SQL throttling/failover, SQL Server lock timeouts and a full database (40544).
     text=' '.join(str(arg) for arg in error.args)
     return state in {'42000','HY000'} and any(
-        f'({code})' in text for code in (1222,40197,40501,40613,10928,10929,49918,49919,49920))
+        f'({code})' in text for code in (1222,40197,40501,40613,10928,10929,40544,49918,49919,49920))
 
 
 def retry_deadlocks(function):

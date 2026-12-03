@@ -41,8 +41,8 @@ def main():
         if exists: c.execute(f"ALTER USER [{username}] WITH PASSWORD='{quoted}'")
         else: c.execute(f"CREATE USER [{username}] WITH PASSWORD='{quoted}'")
         grants={
-            "dbo.BotAccount":"SELECT","dbo.CustomerHandHistory":"SELECT",
-            "reporting.HandProcessing":"SELECT,INSERT,UPDATE",
+            "dbo.BotAccount":"SELECT","dbo.CustomerHandHistory":"SELECT,DELETE",
+            "reporting.HandProcessing":"SELECT,INSERT,UPDATE,DELETE",
             "reporting.HandPlayerResult":"SELECT,INSERT,UPDATE,DELETE",
             "scheduler.Site":"SELECT,UPDATE","scheduler.StakeBand":"SELECT","scheduler.ScheduleWindow":"SELECT","scheduler.MttPlan":"SELECT",
             "scheduler.AccountPolicy":"SELECT","scheduler.AccountDay":"SELECT","scheduler.MachineAssignment":"SELECT",
@@ -53,6 +53,7 @@ def main():
             "scheduler.Command":"SELECT,INSERT,UPDATE","scheduler.Outbox":"SELECT,INSERT,UPDATE"}
         for table,rights in grants.items(): c.execute(f"GRANT {rights} ON OBJECT::{table} TO [{username}]")
         c.execute("GRANT EXECUTE ON OBJECT::scheduler.ExpireOfflineMachines TO [poker_scheduler_app]")
+        c.execute("GRANT EXECUTE ON OBJECT::scheduler.RotateLogTables TO [poker_scheduler_app]")
         c.execute("IF OBJECT_ID('backoffice.SampleHumanSeats') IS NOT NULL GRANT EXECUTE ON OBJECT::backoffice.SampleHumanSeats TO [poker_scheduler_app]")
         conn.commit()
     except BaseException:

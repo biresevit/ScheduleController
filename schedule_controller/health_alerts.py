@@ -22,6 +22,8 @@ log = logging.getLogger(__name__)
 LOBBY_STALE_MINUTES = 10
 OFFLINE_MINUTES = 5
 TIMEOUTS_PER_HOUR = 100
+DATABASE_FULL_PERCENT = 80
+OPERATOR_SITE = 1   # the database is shared: only the operator of the system is told about it
 # How long a problem must last before it is reported (the other checks have the time in their condition).
 HOLD = {"ring": timedelta(minutes=45), "mtt": timedelta(minutes=15)}
 CLEAR_AFTER = timedelta(minutes=10)   # healthy this long: the problem is over
@@ -37,6 +39,11 @@ def check_site(db, site, now) -> dict:
     sid = site["SiteId"]
     n = db.one("SELECT COUNT(*) AS n FROM scheduler.ActionTimeout WHERE SiteId=? AND OccurredUtc>=DATEADD(hour,-1,SYSUTCDATETIME())", sid)["n"]
     result = {"timeouts": f"{n} missed turns in the last hour" if n >= TIMEOUTS_PER_HOUR else None}
+    if sid == OPERATOR_SITE:
+        size = db.one("""SELECT SUM(CAST(FILEPROPERTY(name,'SpaceUsed') AS bigint))/128 AS used,
+            CAST(DATABASEPROPERTYEX(DB_NAME(),'MaxSizeInBytes') AS bigint)/1048576 AS size FROM sys.database_files WHERE type=0""")
+        percent = 100 * size["used"] // size["size"]
+        result["database"] = f"Database {percent}% full ({size['used']} of {size['size']} MB)" if percent >= DATABASE_FULL_PERCENT else None
     machines = db.rows("""SELECT MachineId,LastHeartbeatUtc,LobbyErrorCode,LobbyErrorSinceUtc FROM scheduler.MachineAssignment
         WHERE SiteId=? AND IsEnabled=1 AND MaintenanceTaskId IS NULL""", sid)
     if not site["SchedulingEnabled"] or site["JoinsPaused"] or not machines:
