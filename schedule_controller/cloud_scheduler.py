@@ -40,9 +40,9 @@ def release_at_least(label, minimum):
 
 
 def takes_over_seats(site):
-    """On BluffPoker a login replaces the account's earlier session, so the seat of a PC that stopped reporting can be
+    """On BluffPoker and RYOPS a login replaces the account's earlier session, so the seat of a PC that stopped reporting can be
     taken over from another PC. Other platforms are not known to do that: their accounts are only set aside."""
-    return str(site.get("Platform") or "").lower().startswith("bluffpoker")
+    return str(site.get("Platform") or "").lower().startswith(("bluffpoker", "runyourown"))
 
 
 def cancel_paused_joins(db, site_id):
@@ -227,7 +227,7 @@ class CloudScheduler:
                 for _ in range(max(1,site['MaxJoinsPerTick'])):
                     if not wake_registrations(db,site,stamp,login_rng,self._session):break
                     site['NextMttLoginUtc']=db.one('SELECT NextMttLoginUtc FROM scheduler.Site WHERE SiteId=?',site_id)['NextMttLoginUtc']
-            policies = db.rows("""SELECT p.*,b.IsActive,CONVERT(bit,CASE WHEN b.LoginEmail IS NOT NULL AND b.LoginPassword IS NOT NULL THEN 1 ELSE 0 END) HasLogin,COALESCE(d.SessionSeconds,0) PlayedSeconds,
+            policies = db.rows("""SELECT p.*,b.IsActive,CONVERT(bit,CASE WHEN b.LoginPassword IS NOT NULL THEN 1 ELSE 0 END) HasLogin,COALESCE(d.SessionSeconds,0) PlayedSeconds,
                 l.MachineId OwnerMachine,l.RequiresReconciliation,s.SessionId,s.PlannedEndUtc,
                 s.IsManual SessionManual,s.StartedUtc SessionStart,s.MachineId SessionMachine,
                 prior.ActualEndUtc PreviousEndUtc

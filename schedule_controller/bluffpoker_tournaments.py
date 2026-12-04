@@ -93,6 +93,7 @@ def tournament_info(t: dict) -> dict:
 
 class BluffPokerTournaments:
     """One account's BluffPoker tournaments: registration, seating, table moves, standings and the end."""
+    key = staticmethod(str)   # tournament ids as tournament_worker.tournament_id gives them: UUID text on BluffPoker
 
     def __init__(self, session, log):
         self.session = session
@@ -133,9 +134,9 @@ class BluffPokerTournaments:
         """EvenBet's tournament topics never arrive here."""
 
     def state_for(self, tid, fmt="SNG") -> dict:
-        state = self.active.setdefault(str(tid), {"format": fmt, "entry_idx": 0, "table": None, "addon_decided": False})
+        state = self.active.setdefault(self.key(tid), {"format": fmt, "entry_idx": 0, "table": None, "addon_decided": False})
         if not state.get("poller") or state["poller"].done():
-            state["poller"] = self.spawn(self.follow(str(tid)), "standings")
+            state["poller"] = self.spawn(self.follow(self.key(tid)), "standings")
         return state
 
     async def register(self, tid, fmt: str, entry_idx: int = 0, *, registration_only=False) -> dict:
@@ -166,7 +167,7 @@ class BluffPokerTournaments:
         raise ValueError("Unregistering is not available on BluffPoker yet")
 
     async def resume_registration(self,tid,fmt):
-        tid=str(tid)
+        tid=self.key(tid)
         reply=await self.client.tournament_state(tid)
         if reply.get('myRegistrationStatus') not in REGISTERED:return False
         self.state_for(tid,fmt)['format']=fmt
@@ -177,7 +178,7 @@ class BluffPokerTournaments:
         self.forget(tid)
 
     def forget(self, tid):
-        state = self.active.pop(str(tid), None) or {}
+        state = self.active.pop(self.key(tid), None) or {}
         poller = state.get("poller")
         if poller and not poller.done() and poller is not asyncio.current_task():
             poller.cancel()

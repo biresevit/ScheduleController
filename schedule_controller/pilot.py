@@ -21,7 +21,7 @@ import time
 import uuid
 
 from poker_controller.bot import Bot
-from poker_controller.sites import BLUFFPOKER,EVENBET,create_client,platform_id,table_key
+from poker_controller.sites import BLUFFPOKER,EVENBET,RYOPS,create_client,platform_id,table_key
 from poker_controller.decision import PDecision
 from poker_controller.state import amount_scale,cards
 from poker_controller.transport import ProtocolError
@@ -33,6 +33,7 @@ from .sql_retry import is_transient_database_error
 from .worker_diagnostics import phase as diagnostic_phase, heartbeat_stall
 from .tournament_worker import TOPICS as TOURNAMENT_TOPICS,TournamentPlay,lobby_rows as tournament_lobby_rows,remember_buy_ins,tournament_id
 from .bluffpoker_tournaments import BluffPokerTournaments,lobby_rows as bluffpoker_tournament_rows
+from .ryops_tournaments import RyopsTournaments
 
 log=logging.getLogger(__name__)
 # Audited ordinary NLH/PLO4 demo tables. No fast-fold, double-board, bomb-pot,
@@ -205,6 +206,7 @@ class Session:
         self.attach_observer(self.client,self.observed)
         if self.platform==EVENBET:self.tourneys=TournamentPlay(self,log)
         elif self.platform==BLUFFPOKER:self.tourneys=BluffPokerTournaments(self,log)
+        elif self.platform==RYOPS:self.tourneys=RyopsTournaments(self,log)
 
     def new_client(self):
         """A logged-out client of this account on the site's platform."""
@@ -579,7 +581,8 @@ class Session:
     async def rebuy_or_leave(self,tid):
         """After losing the whole stack, buy back in with the account's ring rebuy chance, else leave."""
         try:
-            await asyncio.sleep(self.rng.uniform(3,8)) # A person reads the result before the dialog.
+            # A person reads the result before the dialog; RYOPS gives a busted seat away after about eight seconds.
+            await asyncio.sleep(self.rng.uniform(3,5 if getattr(self,'platform',None)==RYOPS else 8))
             await self.ready.wait()
             bot=self.bots.get(tid);state=self.client.states.get(tid,{});hero=self.client.hero_seat(state)
             if not bot or bot.leaving or hero is None or tid in self.failures:return
@@ -621,12 +624,12 @@ class Session:
             # A definitive closed-table response proves this ring seat cannot
             # survive. Other refusals and uncertain network failures do not.
             from poker_controller.bluffpoker import BluffPokerError
-            if not (getattr(self,'platform',None)==BLUFFPOKER and isinstance(exc,BluffPokerError)
-                    and exc.code=='TABLE_CLOSED' and exc.status==404 and not exc.uncertain):
-                raise
+            closed=(isinstance(exc,BluffPokerError) and exc.code=='TABLE_CLOSED' and exc.status==404 and not exc.uncertain
+                    if getattr(self,'platform',None)==BLUFFPOKER else getattr(exc,'table_closed',False))
+            if not closed:raise
             self.client.tables.pop(tid,None)
             self.client.states.pop(tid,None)
-            log.info('Restart reconciliation confirmed closed BluffPoker table')
+            log.info('Restart reconciliation confirmed a closed table')
             return None
         return await self.resume_seat(tid)
 
@@ -896,7 +899,7 @@ class Pilot:
                         listed=await candidate.client.list_tables()
                         # client.tables keeps every table the account ever saw. BluffPoker lists the whole lobby each
                         # time, so a closed table must not be joined again: its 404 failed the scan (2026-12-03).
-                        lobby=listed if self.platform==BLUFFPOKER else list(candidate.client.tables.values())
+                        lobby=listed if self.platform in (BLUFFPOKER,RYOPS) else list(candidate.client.tables.values())
                         # EvenBet's demo lobby is limited to the audited tables; BluffPoker's lobby lists only plain
                         # NLH/PLO ring tables (the client drops tournament and special formats).
                         allowed=TABLE_IDS if self.platform==EVENBET else None
@@ -910,9 +913,11 @@ class Pilot:
                                 await candidate.client.join(tid)
                                 await candidate.client.wait_state(tid,lambda s,tid=tid,version=version: candidate.client.state_versions.get(tid,0)>version)
                             except Exception as exc:
-                                if self.platform!=BLUFFPOKER or not table_gone(exc):raise
+                                if self.platform==EVENBET or not table_gone(exc):raise
                                 skipped[tid]=exc  # it closed after the listing: only this table is left out
-                        subscriptions=[asyncio.create_task(join_table(tid)) for tid in info]
+                        # RYOPS lists how many players a table has, and the client already knows the empty ones.
+                        subscriptions=[asyncio.create_task(join_table(tid)) for tid,row in info.items()
+                                       if self.platform!=RYOPS or row.get('np') or tid in candidate.queues]
                         try:
                             await asyncio.gather(*subscriptions)
                         finally:
@@ -987,7 +992,7 @@ class Pilot:
                 'stack':Decimal(s.get('c',0))/100,'bet':Decimal(s.get('b',0))/100,
                 'in_game':bool(s.get('d')),'away':bool(s.get('f',0)&1),'hand':str(state.get('gi','')),'observed':stamp_state} for i,s in live]
         if observer_tournaments is not None:
-            rows=bluffpoker_tournament_rows if self.platform==BLUFFPOKER else tournament_lobby_rows
+            rows=tournament_lobby_rows if self.platform==EVENBET else bluffpoker_tournament_rows
             self.tables.extend(rows(observer_tournaments,stamp))
             remember_buy_ins(self.platform,self.tables)
         took=time.monotonic()-scan_started

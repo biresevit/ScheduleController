@@ -7,7 +7,7 @@ import asyncio
 import os
 import logging
 import re
-from poker_controller.sites import BLUFFPOKER,EVENBET
+from poker_controller.sites import BLUFFPOKER,EVENBET,RYOPS
 log=logging.getLogger(__name__)
 
 
@@ -24,7 +24,7 @@ def enabled(session=None):
 def wallets(platform,response):
     """Only monetary fields; never store a raw response or infer a fiat mapping."""
     if not isinstance(response,dict):return None
-    if platform==BLUFFPOKER:
+    if platform in (BLUFFPOKER,RYOPS):
         amount=balance_native(platform,response)
         return [{'money_type':None,'available_native':amount}] if amount is not None else None
     rows=response.get('cashInfoList') if platform==EVENBET else None
@@ -42,7 +42,7 @@ def wallets(platform,response):
 
 
 def balance_native(platform, response):
-    if platform != BLUFFPOKER or not isinstance(response, dict):
+    if platform not in (BLUFFPOKER, RYOPS) or not isinstance(response, dict):
         return None
     # Preserve the account-summary native integer units, as used by
     # BluffPokerTournaments.affordable. Do not infer a fiat conversion.
@@ -58,6 +58,8 @@ async def sample(session):
             return None, 'authentication_unavailable'
         # Direct existing bearer: authed()/balance() can refresh or re-login.
         response = await asyncio.wait_for(hub.call('GET', '/player/account/summary', bearer=hub.access, topic='diagnostic-summary'), 8)
+    elif session.platform == RYOPS:
+        response = await client.balance()   # kept up to date by the server; nothing is requested
     else:
         # Existing WebSocket request has no login/reconnect path.
         response = await asyncio.wait_for(client.connection.request('GetBalance'), 8)
