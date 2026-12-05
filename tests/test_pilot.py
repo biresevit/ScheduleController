@@ -630,3 +630,20 @@ def test_bluffpoker_scan_fails_when_no_table_answers():
     p,_=lobby_pilot(closed={'a','b','gone'})
     asyncio.run(p.refresh())
     assert p.tables==[] and p.reports[0].code=='TABLE_CLOSED'
+
+
+def test_parking_waits_for_a_publish_in_progress():
+    # A publish that copied the unparked entry must finish before the park, or it overwrites it (2026-12-05).
+    calls=[]
+    p=Pilot.__new__(Pilot)
+    p.publish_lock=asyncio.Lock();p.clients={};p.policies={1:{'Username':'a'}}
+    p.repo=SimpleNamespace(park_registered_entry=lambda eid:calls.append(('park',eid)))
+    e={'id':'e1','account':1,'table':'T5','session':'s','status':'joining'}
+    async def run():
+        async with p.publish_lock:
+            task=asyncio.create_task(p.park_tournament_registration(e))
+            await asyncio.sleep(0.05)
+            calls.append('publish done')
+        await task
+    asyncio.run(run())
+    assert calls==['publish done',('park','e1')] and e['parked'] is True and e['session'] is None

@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections import Counter
+import contextlib
 import copy
 from datetime import datetime,timedelta,timezone
 from decimal import Decimal
@@ -858,8 +859,11 @@ class Pilot:
         return True
 
     async def park_tournament_registration(self,e):
-        await asyncio.to_thread(self.repo.park_registered_entry,e['id'])
-        e.update(parked=True,session=None,status='joining',play_table=None)
+        # Under the publish lock: a publish already writing the unparked copy overwrote the park, and the journal then
+        # never parked it again (tester_1380, 2026-12-05: registered, never woken, entry open after the MTT ended).
+        async with self.__dict__.get('publish_lock') or contextlib.nullcontext():
+            await asyncio.to_thread(self.repo.park_registered_entry,e['id'])
+            e.update(parked=True,session=None,status='joining',play_table=None)
         client=self.clients.get(e['account'])
         if client:client.tourneys.park_registration(tournament_id(e['table']))
         log.info('PARKED future MTT registration %s / %s; no playing session',self.policies[e['account']]['Username'],e['table'])

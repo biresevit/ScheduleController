@@ -66,7 +66,8 @@ def wake_registrations(db, site, stamp, rng, session_factory):
     sid = site['SiteId']
     db.execute("""UPDATE e SET IsOpen=0,Status='closed',ClosedUtc=SYSUTCDATETIME()
         FROM scheduler.Entry e JOIN scheduler.LobbyTable l ON l.SiteId=e.SiteId AND l.TableId=e.TableId
-        WHERE e.SiteId=? AND e.IsOpen=1 AND e.IsParked=1 AND l.TournamentState='completed'""", sid)
+        WHERE e.SiteId=? AND e.IsOpen=1 AND l.TournamentState='completed' AND l.TableType='MTT'
+          AND (e.IsParked=1 OR (e.SeatedUtc IS NULL AND e.Status IN ('reserved','joining')))""", sid)
     next_due = site.get('NextMttLoginUtc')
     now = stamp.replace(tzinfo=None)
     if next_due is not None and next_due > now + timedelta(seconds=30):
