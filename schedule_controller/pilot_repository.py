@@ -374,8 +374,8 @@ class Repository(ChatRepository,ManualRepository):
                 except Exception: pass
 
     @retry_deadlocks
-    def claim_observer(self):
-        """A lobby scan must never log in an account owned by another PC."""
+    def claim_observer(self,refused=()):
+        """A lobby scan must never log in an account owned by another PC, nor one of the refused accounts."""
         with self.transaction() as db:
             owner=db.one("SELECT WorkerEpoch FROM scheduler.MachineAssignment WITH(UPDLOCK,HOLDLOCK) WHERE SiteId=:site AND MachineId=:machine")
             if not owner or str(owner['WorkerEpoch']).lower()!=str(self.epoch).lower():raise RuntimeError('Worker epoch lost')
@@ -383,7 +383,8 @@ class Repository(ChatRepository,ManualRepository):
                 JOIN dbo.BotAccount b ON b.BotAccountId=p.BotAccountId
                 LEFT JOIN scheduler.AccountLease l WITH(UPDLOCK,HOLDLOCK) ON l.BotAccountId=p.BotAccountId
                 WHERE p.SiteId=:site AND p.IsEnabled=1 AND p.IsSynthetic=0 AND p.DeletedUtc IS NULL
-                    AND b.IsActive=1 AND l.BotAccountId IS NULL ORDER BY p.BotAccountId""")
+                    AND b.IsActive=1 AND l.BotAccountId IS NULL
+                    AND p.BotAccountId NOT IN(SELECT CONVERT(int,value) FROM OPENJSON(?)) ORDER BY p.BotAccountId""",json.dumps(list(refused)))
             if row:
                 db.execute("""INSERT scheduler.AccountLease(BotAccountId,SiteId,MachineId,WorkerEpoch,LeaseToken,LeaseUntilUtc,LastConfirmedUtc)
                     VALUES(?,:site,:machine,?,?,DATEADD(second,90,SYSUTCDATETIME()),SYSUTCDATETIME())""",row['BotAccountId'],self.epoch,str(uuid.uuid4()))

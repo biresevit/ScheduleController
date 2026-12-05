@@ -49,6 +49,7 @@ FENCE_SECONDS=120
 # The worker loop publishes (its heartbeat) at least this often, whatever the lobby refresh interval.
 HEARTBEAT_SECONDS=30
 LOBBY_SCAN_TIMEOUT_SECONDS=45
+SCAN_REFUSED_SECONDS=1800  # an account whose scan login was refused is not tried again for this long
 RECONCILIATION_RETRY_SECONDS=30
 WATCH_SECONDS=5
 DATABASE_RETRY_SECONDS=2
@@ -691,6 +692,7 @@ class Session:
 
 
 class Pilot:
+    scan_refused={}  # account -> monotonic time until which lobby scans leave it out; replaced, never changed in place
     def __init__(self,args):
         self.args=args;self.epoch=guid();self.repo=Repository(self.epoch,getattr(args,'site_id',1),getattr(args,'machine_id',1));self.rng=random.Random(args.seed)
         self.clients={};self.entries={};self.sessions=[];self.accounting={};self.intervals=[];self.sequence=0
@@ -881,16 +883,28 @@ class Pilot:
                 candidates=sorted(self.clients.values(),key=lambda c: not lobby_observer_usable(c))
                 # A disabled PC logs no account in just to scan the lobby; seated accounts still read their own tables.
                 if not any(lobby_observer_usable(c) for c in candidates) and                 await asyncio.to_thread(getattr(self.repo,'machine_enabled',lambda:True)):
-                    scan_account=await asyncio.to_thread(self.repo.claim_observer)
+                    # Accounts refused a moment ago are left out, or every scan would pick the same one again.
+                    refused=[aid for aid,until in self.scan_refused.items() if until>time.monotonic()]
+                    claim=(lambda:self.repo.claim_observer(refused)) if refused else self.repo.claim_observer
+                    scan_account=await asyncio.to_thread(claim)
                     if scan_account is not None and scan_account not in self.policies:
                         await asyncio.to_thread(self.repo.release_observer,scan_account)
                         scan_account=None
                         await self.configuration()
-                        scan_account=await asyncio.to_thread(self.repo.claim_observer)
+                        scan_account=await asyncio.to_thread(claim)
                     if scan_account is not None:
                         temporary=Session(self.policies[scan_account],self.decision,self.rng,site=self.config['site'])
-                        await temporary.open('lobby scan')
-                        candidates.append(temporary)
+                        try:
+                            await temporary.open('lobby scan')
+                            candidates.append(temporary)
+                        except TimeoutError:raise
+                        except Exception as exc:
+                            # One failed login (a wrong password) must not stop the site and drop every seat.
+                            last_error=exc
+                            if isinstance(exc,ProtocolError) and not rate_limited(exc):
+                                self.scan_refused={**self.scan_refused,scan_account:time.monotonic()+SCAN_REFUSED_SECONDS}
+                            log.warning('Lobby scan login failed for %s: %s %s',temporary.policy['Username'],
+                                        type(exc).__name__,getattr(exc,'code','') or '')
                 for candidate in candidates:
                     try:
                         await candidate.ready.wait()
@@ -940,7 +954,7 @@ class Pilot:
                         if rate_limited(exc):
                             break
                 if observer is None:
-                    if not candidates:
+                    if not candidates and last_error is None:
                         self.info={};self.tables=[];self.seats={}
                         return
                     # The bots keep playing: only this lobby snapshot is missing. Stopping the site here dropped every

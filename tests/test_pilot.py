@@ -213,6 +213,33 @@ def test_expired_rest_credentials_do_not_prevent_a_fresh_lobby_observer(monkeypa
     assert p.tables==[]
 
 
+def test_refused_scan_login_keeps_the_site_running_and_uses_another_account(monkeypatch):
+    import schedule_controller.pilot as module
+    from poker_controller.transport import ProtocolError
+    opened=[];claims=[];released=[];reports=[]
+    class FakeSession:
+        def __init__(self,policy,decision,rng,repo=None,site=None):
+            self.policy=policy;self.failures={};self.ready=asyncio.Event();self.ready.set();self.observed={}
+            self.client=SimpleNamespace(connection=SimpleNamespace(failure=None),tables={},states={},
+                state_versions={},player_id=20,list_tables=AsyncMock(return_value=[]))
+        async def open(self,purpose):
+            opened.append(self.policy['BotAccountId'])
+            if self.policy['BotAccountId']==1:raise ProtocolError({'t':'Login','text':'refused','resultCode':11})
+        async def close(self):pass
+    monkeypatch.setattr(module,'Session',FakeSession)
+    def claim(refused=()):
+        claims.append(list(refused));return 2 if 1 in refused else 1
+    async def report(error):reports.append(error)
+    p=Pilot.__new__(Pilot)
+    p.clients={};p.entries={};p.info={};p.tables=[{'id':'kept'}];p.seats={};p.config={'site':{'Platform':'EvenBet'}}
+    p.policies={1:{'Username':'a','BotAccountId':1},2:{'Username':'b','BotAccountId':2}};p.decision=object();p.rng=random.Random(1)
+    p.repo=SimpleNamespace(claim_observer=claim,release_observer=released.append);p.report_lobby=report
+    asyncio.run(p.refresh())
+    assert p.tables==[{'id':'kept'}] and isinstance(reports[0],ProtocolError) and released==[1]
+    asyncio.run(p.refresh())
+    assert opened==[1,2] and claims==[[],[1]] and released==[1,2] and Pilot.scan_refused=={}
+
+
 def test_idle_pc_does_not_log_in_another_machines_owned_account(monkeypatch):
     import schedule_controller.pilot as module
     p=Pilot.__new__(Pilot)
